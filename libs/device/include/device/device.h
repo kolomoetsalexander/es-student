@@ -1,11 +1,5 @@
 #pragma once
-
-
 #include <stdint.h>
-
-
-
-
 
 typedef struct {
     const char *board;

@@ -1,6 +1,5 @@
 #pragma once
 
-// Internal BME280 register map. This header is not part of the public API.
 enum {
     REG_CAL_TP_H1 = 0x88,
     REG_CAL_H2_H6 = 0xE1,

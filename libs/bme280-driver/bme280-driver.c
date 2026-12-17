@@ -1,14 +1,26 @@
 #include "bme280-driver.h"
 #include "bme280-regs.h"
 
-enum { RESET_STARTUP_US = 2000, READY_TIMEOUT_US = 20000 };
-
 static bme280_status_t check_id(bme280_t *sensor)
 {
-    uint8_t id = 0;
+    uint8_t id;
     if (!sensor->read(sensor->interface, REG_ID, &id, 1))
         return BME280_IO_ERROR;
+
     return id == CHIP_ID ? BME280_OK : BME280_WRONG_DEVICE;
+}
+
+bme280_status_t bme280_check_id(bme280_t *sensor)
+{
+    if (sensor == NULL)
+        return BME280_BAD_ARGUMENT;
+    if (!sensor->_init)
+        return BME280_NOT_INITIALIZED;
+
+    if (sensor->read == NULL)
+        return BME280_BAD_ARGUMENT;
+
+    return check_id(sensor);
 }
 
 static bool write_byte(bme280_t *sensor, uint8_t reg, uint8_t value)
@@ -16,11 +28,11 @@ static bool write_byte(bme280_t *sensor, uint8_t reg, uint8_t value)
     return sensor->write(sensor->interface, reg, &value, 1);
 }
 
-// Wait for reset to finish or for a forced measurement to return to sleep.
-// Both the polling period and the final result are bounded by one deadline.
+enum { RESET_STARTUP_US = 2000, READY_TIMEOUT_US = 20000 };
+
 static bme280_status_t wait_ready(bme280_t *sensor, bool resetting)
 {
-    const uint64_t start = sensor->time_us(sensor->interface);
+    uint64_t start = sensor->time_us(sensor->interface);
     if (resetting)
     {
         while (sensor->time_us(sensor->interface) - start < RESET_STARTUP_US)
@@ -31,8 +43,7 @@ static bme280_status_t wait_ready(bme280_t *sensor, bool resetting)
     while (sensor->time_us(sensor->interface) - start < READY_TIMEOUT_US)
     {
         uint8_t regs[2] = {0};
-        if (!sensor->read(sensor->interface, REG_STATUS,
-                          regs, resetting ? 1u : 2u))
+        if (!sensor->read(sensor->interface, REG_STATUS, regs, resetting ? 1 : 2))
             return BME280_IO_ERROR;
 
         if (sensor->time_us(sensor->interface) - start >= READY_TIMEOUT_US)
@@ -45,14 +56,15 @@ static bme280_status_t wait_ready(bme280_t *sensor, bool resetting)
 
     if (sensor->log != NULL)
         sensor->log(sensor->interface, resetting
-                    ? "Истекло время ожидания после сброса"
-                    : "Истекло время ожидания измерения");
+            ? "Истекло время ожидания после сброса"
+            : "Истекло время ожидания измерения");
+
     return BME280_TIMEOUT;
 }
 
 static uint16_t le16(const uint8_t *bytes)
 {
-    return (uint16_t)bytes[0] | (uint16_t)((uint16_t)bytes[1] << 8);
+    return (uint16_t)bytes[0] | (uint16_t)bytes[1] << 8;
 }
 
 static int16_t signed_field(uint16_t value, uint16_t sign)
@@ -63,8 +75,8 @@ static int16_t signed_field(uint16_t value, uint16_t sign)
 static bool read_calibration(bme280_t *sensor, bme280_calibration_t *out)
 {
     uint8_t tp[26], h[7];
-    if (!sensor->read(sensor->interface, REG_CAL_TP_H1, tp, sizeof(tp)) ||
-        !sensor->read(sensor->interface, REG_CAL_H2_H6, h, sizeof(h)))
+    if (!sensor->read(sensor->interface, REG_CAL_TP_H1, tp, sizeof tp) ||
+        !sensor->read(sensor->interface, REG_CAL_H2_H6, h, sizeof h))
         return false;
 
     *out = (bme280_calibration_t){
@@ -80,11 +92,11 @@ static bool read_calibration(bme280_t *sensor, bme280_calibration_t *out)
         .dig_P7 = signed_field(le16(tp + 18), 0x8000),
         .dig_P8 = signed_field(le16(tp + 20), 0x8000),
         .dig_P9 = signed_field(le16(tp + 22), 0x8000),
-        .dig_H1 = tp[25],  // 0xA1, while 0xA0 is reserved.
+        .dig_H1 = tp[25],
         .dig_H2 = signed_field(le16(h), 0x8000),
         .dig_H3 = h[2],
-        .dig_H4 = signed_field(((uint16_t)h[3] << 4) | (h[4] & 0x0F), 0x800),
-        .dig_H5 = signed_field(((uint16_t)h[5] << 4) | (h[4] >> 4), 0x800),
+        .dig_H4 = signed_field((uint16_t)h[3] << 4 | (h[4] & 0x0F), 0x800),
+        .dig_H5 = signed_field((uint16_t)h[5] << 4 | (h[4] >> 4), 0x800),
         .dig_H6 = (int8_t)signed_field(h[6], 0x80),
     };
     return true;
@@ -94,26 +106,31 @@ bme280_status_t bme280_init(bme280_t *sensor)
 {
     if (sensor == NULL)
         return BME280_BAD_ARGUMENT;
-   
+
     sensor->_init = false;
     sensor->ready = false;
     if (sensor->read == NULL || sensor->write == NULL || sensor->time_us == NULL)
         return BME280_BAD_ARGUMENT;
+
     bme280_status_t status = check_id(sensor);
-    if (status == BME280_IO_ERROR && sensor->log != NULL)
-        sensor->log(sensor->interface, "Не удалось прочитать регистр ID");
     if (status != BME280_OK)
+    {
+        if (status == BME280_IO_ERROR && sensor->log != NULL)
+            sensor->log(sensor->interface, "Не удалось прочитать регистр ID");
         return status;
+    }
 
     if (!write_byte(sensor, REG_RESET, SOFT_RESET))
         return BME280_IO_ERROR;
+
     status = wait_ready(sensor, true);
     if (status != BME280_OK)
         return status;
+
     bme280_calibration_t calibration;
     if (!read_calibration(sensor, &calibration))
         return BME280_IO_ERROR;
-    // Forced mode will be selected by bme280_measure_raw(), not by init.
+
     if (!write_byte(sensor, REG_CONFIG, 0x00) ||
         !write_byte(sensor, REG_CTRL_HUM, OSRS_X1) ||
         !write_byte(sensor, REG_CTRL_MEAS, CTRL_MEAS_X1))
@@ -125,51 +142,34 @@ bme280_status_t bme280_init(bme280_t *sensor)
     return BME280_OK;
 }
 
-bme280_status_t bme280_check_id(bme280_t *sensor)
+bme280_status_t bme280_read_reg(bme280_t *sensor, uint8_t reg, uint8_t *buffer, size_t length)
 {
     if (sensor == NULL)
         return BME280_BAD_ARGUMENT;
     if (!sensor->_init)
         return BME280_NOT_INITIALIZED;
-    if (sensor->read == NULL)
+    if (sensor->read == NULL || buffer == NULL || length == 0 || length > (size_t)256 - reg)
         return BME280_BAD_ARGUMENT;
-    return check_id(sensor);
-}
 
-bme280_status_t bme280_read_reg(bme280_t *sensor, uint8_t reg,
-                                uint8_t *buffer, size_t length)
-{
-    if (sensor == NULL)
-        return BME280_BAD_ARGUMENT;
-    if (!sensor->_init)
-        return BME280_NOT_INITIALIZED;
-    if (sensor->read == NULL || buffer == NULL || length == 0 ||
-        length > (size_t)(0x100u - reg))
-        return BME280_BAD_ARGUMENT;
-    return sensor->read(sensor->interface, reg, buffer, length)
-        ? BME280_OK : BME280_IO_ERROR;
+    return sensor->read(sensor->interface, reg, buffer, length) ? BME280_OK : BME280_IO_ERROR;
 }
-
 
 bme280_status_t bme280_write_reg(bme280_t *sensor, uint8_t reg, uint8_t value)
 {
-
     if (sensor == NULL)
         return BME280_BAD_ARGUMENT;
     if (!sensor->_init)
         return BME280_NOT_INITIALIZED;
     if (sensor->write == NULL)
         return BME280_BAD_ARGUMENT;
-    // External writes invalidate our knowledge of configuration.
+
     sensor->ready = false;
     return write_byte(sensor, reg, value) ? BME280_OK : BME280_IO_ERROR;
 }
 
 static uint32_t read_adc20(const uint8_t *bytes)
 {
-    return ((uint32_t)bytes[0] << 12) |
-           ((uint32_t)bytes[1] << 4) |
-           ((uint32_t)bytes[2] >> 4);
+    return (uint32_t)bytes[0] << 12 | (uint32_t)bytes[1] << 4 | bytes[2] >> 4;
 }
 
 bme280_status_t bme280_measure_raw(bme280_t *sensor, bme280_raw_t *out)
@@ -181,6 +181,7 @@ bme280_status_t bme280_measure_raw(bme280_t *sensor, bme280_raw_t *out)
     if (out == NULL || !sensor->ready || sensor->read == NULL ||
         sensor->write == NULL || sensor->time_us == NULL)
         return BME280_BAD_ARGUMENT;
+
     sensor->ready = false;
     if (!write_byte(sensor, REG_CTRL_MEAS, CTRL_MEAS_X1 | MODE_FORCED))
         return BME280_IO_ERROR;
@@ -190,13 +191,13 @@ bme280_status_t bme280_measure_raw(bme280_t *sensor, bme280_raw_t *out)
         return status;
 
     uint8_t buffer[8];
-    if (!sensor->read(sensor->interface, REG_DATA, buffer, sizeof(buffer)))
+    if (!sensor->read(sensor->interface, REG_DATA, buffer, sizeof buffer))
         return BME280_IO_ERROR;
 
     *out = (bme280_raw_t){
         .pressure = read_adc20(buffer),
         .temperature = read_adc20(buffer + 3),
-        .humidity = (uint16_t)(((uint16_t)buffer[6] << 8) | buffer[7]),
+        .humidity = (uint16_t)((uint16_t)buffer[6] << 8 | buffer[7]),
     };
     sensor->ready = true;
     return BME280_OK;
@@ -210,8 +211,14 @@ static int32_t compensate_temperature(uint32_t adc, const bme280_calibration_t *
     int64_t linear = (linear_delta * cal->dig_T2) >> 11;
     int64_t quadratic = (quadratic_delta * quadratic_delta) >> 12;
     quadratic = (quadratic * cal->dig_T3) >> 14;
+
     *t_fine = (int32_t)(linear + quadratic);
-    return (*t_fine * 5 + 128) >> 8;  // 0.01 degree Celsius.
+
+    // Результат Bosch в сотых долях °C.
+    int32_t temperature_centi_c = (*t_fine * 5 + 128) >> 8;
+
+    // Поле temperature_centi_c использует те же единицы.
+    return temperature_centi_c;
 }
 
 static uint32_t compensate_pressure(uint32_t adc, int32_t t_fine,
@@ -232,13 +239,16 @@ static uint32_t compensate_pressure(uint32_t adc, int32_t t_fine,
 
     int64_t pressure = (1LL << 20) - adc;
     pressure = ((pressure * (1LL << 31) - offset) * 3125) / divisor;
+
     int64_t scaled_pressure = pressure >> 13;
     int64_t quadratic = (cal->dig_P9 * scaled_pressure * scaled_pressure) >> 25;
     int64_t linear = (cal->dig_P8 * pressure) >> 19;
 
-    // Bosch pressure is Q24.8 (256 means one Pa).
+    // Результат Bosch в формате Q24.8. Значение 256 соответствует 1 Па.
     uint32_t pressure_q24_8 = (uint32_t)(((pressure + quadratic + linear) >> 8)
-                                               + cal->dig_P7 * 16);
+                                       + cal->dig_P7 * 16);
+
+    // Переводим в целые паскали. Половина делителя нужна для округления.
     return (uint32_t)(((uint64_t)pressure_q24_8 + 128) / 256);
 }
 
@@ -267,8 +277,10 @@ static uint32_t compensate_humidity(uint16_t adc, int32_t t_fine,
     if (humidity > humidity_max)
         humidity = humidity_max;
 
-    // Bosch humidity is Q22.10 (1024 means one percent RH).
+    // Результат Bosch в формате Q22.10. Значение 1024 соответствует 1 %RH.
     uint32_t humidity_q22_10 = (uint32_t)(humidity >> 12);
+
+    // Переводим в тысячные доли %RH и округляем.
     return (humidity_q22_10 * 1000 + 512) / 1024;
 }
 
@@ -280,7 +292,7 @@ bme280_status_t bme280_measure(bme280_t *sensor, bme280_sample_t *out)
         return BME280_NOT_INITIALIZED;
     if (out == NULL)
         return BME280_BAD_ARGUMENT;
-    
+
     bme280_raw_t raw;
     bme280_status_t status = bme280_measure_raw(sensor, &raw);
     if (status != BME280_OK)
@@ -289,7 +301,7 @@ bme280_status_t bme280_measure(bme280_t *sensor, bme280_sample_t *out)
     const bme280_calibration_t *cal = &sensor->calibration;
     int32_t t_fine;
     int32_t temperature_centi_c = compensate_temperature(raw.temperature, cal, &t_fine);
-    // Assign only after a fully successful acquisition.
+
     *out = (bme280_sample_t){
         .temperature_centi_c = temperature_centi_c,
         .pressure_pa = compensate_pressure(raw.pressure, t_fine, cal),
